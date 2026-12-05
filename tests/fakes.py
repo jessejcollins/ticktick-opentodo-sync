@@ -209,6 +209,8 @@ class FakeOpenTodo:
         self.writes: list[tuple[str, Any]] = []
         self.idempotency: dict[str, str] = {}
         self.refuse_occurrences = False
+        self.rechecks = 0
+        """Calls of :meth:`recheck_creates` (the browser race needs a real client to test)."""
         self.today: str | None = None
         """Set by habit tests: OpenTodo's idea of today, for log_habit."""
         self.unlisted: set[str] = set()
@@ -303,6 +305,10 @@ class FakeOpenTodo:
         self.writes.append(("update", body))
         self.tasks_[task_id] |= body
         return copy.deepcopy(self.tasks_[task_id])
+
+    def recheck_creates(self) -> int:
+        self.rechecks += 1
+        return 0
 
     def complete_occurrence(self, task_id: str, date: str, completed_at: int | None) -> JSON:
         """Like OpenTodo: a completed record for ``date``, and the series moves on a day."""

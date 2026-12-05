@@ -519,6 +519,43 @@ def test_placeholder_habits_project_name_is_repaired(env: Env) -> None:
     env.quiet()
 
 
+def _record(env: Env, habit: dict[str, Any], day: str) -> str:
+    """A done day outside the check-in window, titled with the placeholder."""
+    return env.ot.add_task(
+        PLACEHOLDER,
+        habit["project_id"],
+        series_id=habit["id"],
+        occurrence_date=day,
+        completed_at=1,
+        due={"date": day},
+    )
+
+
+def test_placeholder_records_get_their_series_title(env: Env) -> None:
+    """2026-12-04: three days of a habit kept the placeholder its name had on 2026-11-24."""
+    env.tt.add_habit("Read")
+    env.run()
+    rid = _record(env, env.ot_habit("Read"), "2026-10-01")
+    env.run(dry_run=True)
+    assert env.ot.tasks_[rid]["title"] == PLACEHOLDER
+    env.run()
+    assert env.ot.tasks_[rid]["title"] == "Read"
+    env.quiet()
+
+
+def test_placeholder_records_wait_for_their_series_repair(env: Env) -> None:
+    env.tt.add_habit("Drink water")
+    env.run()
+    habit = env.ot_habit("Drink water")
+    habit["title"] = PLACEHOLDER
+    rid = _record(env, habit, "2026-10-01")
+    env.run()  # the habit's name is repaired; its record waits for a readable name
+    assert habit["title"] == "Drink water" and env.ot.tasks_[rid]["title"] == PLACEHOLDER
+    env.run()
+    assert env.ot.tasks_[rid]["title"] == "Drink water"
+    env.quiet()
+
+
 def test_skipped_today_is_left_alone(env: Env) -> None:
     hid = env.tt.add_habit("Run")
     env.tt.checkins[(hid, 20261120)] = 2

@@ -8,8 +8,10 @@ A value that cannot be decrypted marks its object with :data:`UNREADABLE` instea
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, cast
 
 from . import e2ee
@@ -36,6 +38,23 @@ task's relative reminders match. Other kinds (absolute, deadline, location) are 
 TASK_CONTENT = ("title", "description")
 NAME_CONTENT = ("name",)
 
+RECHECK_AFTER = 3.0
+"""Seconds after the last create before :meth:`OpenTodo.recheck_creates` reads them back.
+
+An open browser saves its copy of the placeholder within a second of the create (seen 0.4 s
+after the content was written)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Created:
+    """An object this pass created, with the content it was given (plaintext, in memory)."""
+
+    entity: str
+    collection: str
+    obj_id: str
+    content: JSON
+    fields: tuple[str, ...]
+
 
 class EncryptionLockedError(Exception):
     """OpenTodo is encrypted and this client has no usable key."""
@@ -55,6 +74,9 @@ class OpenTodo:
         unlock_passphrase: Callable[[e2ee.KeyRecord, str], e2ee.AccountKey] = (
             e2ee.unlock_with_passphrase
         ),
+        recheck_after: float = RECHECK_AFTER,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.http = http
         self._passphrase = passphrase
@@ -67,6 +89,12 @@ class OpenTodo:
         self.encrypted = False
         self._reminders: dict[str, list[JSON]] = {}
         """Task id -> its live relative reminders, as of :meth:`tasks` plus our writes."""
+        self._recheck_after = recheck_after
+        self._sleep = sleep
+        self._clock = clock
+        self._created: list[_Created] = []
+        """Encrypted creates of this pass, for :meth:`recheck_creates`."""
+        self._last_create = 0.0
 
     # --- encryption ---------------------------------------------------------------------
 
@@ -77,6 +105,7 @@ class OpenTodo:
         it on, the pass stops. Otherwise a server answering "off" (or a ``/me`` that changed
         shape) would get every write in plaintext, decrypted with the key from earlier passes.
         """
+        self._created = []  # a pass that stopped early never re-checked: the repair covers it
         me = self.http.request("GET", "/api/v1/me")
         if not isinstance(me, dict):
             # Never read "encryption off" from a response we don't understand.
@@ -194,7 +223,61 @@ class OpenTodo:
                     exc,
                 )
             raise
+        self._created.append(_Created(entity, collection, new_id, content, fields))
+        self._last_create = self._clock()
         return self._open(entity, _obj(resp), fields)
+
+    def recheck_creates(self) -> int:
+        """Write this pass's creates again where an open browser saved the placeholder over them.
+
+        A browser with OpenTodo open is sent the create's plaintext placeholder, encrypts it on
+        sight and saves it, sometimes after the content was written: the object then shows the
+        placeholder until the next pass repairs it from TickTick (up to one loop interval).
+        Each create is read back once, a few seconds after the last one, and its content is
+        written again if needed. Returns how many were. Failures are only logged, as the next
+        pass's repair still covers them.
+        """
+        created, self._created = self._created, []
+        if not created:
+            return 0
+        wait = self._last_create + self._recheck_after - self._clock()
+        if wait > 0:
+            self._sleep(wait)
+        rewritten = 0
+        for c in created:
+            try:
+                if self._rewrite_if_placeholder(c):
+                    rewritten += 1
+            except Exception as exc:
+                log.warning(
+                    "could not re-check OpenTodo %s %s after creating it: %s",
+                    c.entity,
+                    c.obj_id,
+                    exc,
+                )
+        return rewritten
+
+    def _rewrite_if_placeholder(self, c: _Created) -> bool:
+        path = f"/api/v1/{c.collection}/{c.obj_id}"
+        data = self.http.request("GET", path, not_found_ok=True)
+        if data is None:
+            return False  # gone since
+        if isinstance(data, dict) and isinstance(data.get(c.entity), dict):
+            data = data[c.entity]  # in case it comes wrapped, like the listings
+        if not (isinstance(data, dict) and str(data.get("id")) == c.obj_id):
+            raise TypeError(f"unexpected response: {type(data).__name__}")
+        current = self._open(c.entity, data, c.fields)
+        if current.get("deleted_at") is not None:
+            return False
+        if not any(current.get(f) == PLACEHOLDER for f in c.content):
+            return False
+        self.http.request("PATCH", path, json=self._seal(c.entity, c.obj_id, c.content, c.fields))
+        log.info(
+            "OpenTodo %s %r: an open browser saved the create placeholder over it; written again",
+            c.entity,
+            c.content.get("title") or c.content.get("name") or c.obj_id,
+        )
+        return True
 
     # --- API ----------------------------------------------------------------------------
 

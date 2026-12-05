@@ -127,6 +127,17 @@ def test_created_labels_are_forgotten_once_seen(env: Env) -> None:
     assert env.state.get_meta_json(CREATED_LABELS) is None
 
 
+def test_creates_are_rechecked_only_by_real_passes(env: Env) -> None:
+    env.tt.add_task("x")
+    env.run(dry_run=True)
+    assert env.ot.rechecks == 0
+    env.run()
+    assert env.ot.rechecks == 1  # at the end of the pass
+    env.tt.add_task("y", env.tt.add_project("Work"))
+    env.run()
+    assert env.ot.rechecks == 3  # also before reading the new project back
+
+
 def test_dry_run_writes_nothing(env: Env) -> None:
     env.tt.add_task("x", env.tt.add_project("Work"))
     res = env.run(dry_run=True)

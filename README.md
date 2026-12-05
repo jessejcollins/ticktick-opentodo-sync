@@ -241,7 +241,7 @@ With encryption on, OpenTodo's server only holds ciphertext for task titles and 
 - **Safety checks:**
   - With a secret set, OpenTodo must report encryption on. If it says it's off, or stops saying, every pass stops instead of writing plaintext. If you turn encryption off in OpenTodo, remove the secret from `.env`.
   - The TickTick client refuses to write any encrypted value.
-  - If a browser tab open on OpenTodo overwrites a just-created task, habit or project with the sync's temporary placeholder, the next pass puts the content back from TickTick.
+  - If a browser tab open on OpenTodo overwrites a just-created task, habit, project or label with the sync's temporary placeholder, the sync reads its new objects back a few seconds after creating them and writes their content again. Anything it misses is put back from TickTick on the next pass. A habit day or repeating-task completion that OpenTodo recorded under the placeholder gets the habit's or task's title back.
 
 ## Pairing tasks that already exist
 

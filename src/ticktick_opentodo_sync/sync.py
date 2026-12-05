@@ -82,6 +82,7 @@ class OpenTodoApi(Protocol):
     def delete_task(self, task_id: str) -> None: ...
     def complete_occurrence(self, task_id: str, date: str, completed_at: int | None) -> JSON: ...
     def log_habit(self, habit_id: str, day: str, state: str, timezone: str | None) -> JSON: ...
+    def recheck_creates(self) -> int: ...
 
 
 @dataclass
@@ -170,6 +171,9 @@ class World:
     """Open OpenTodo habits (the habit task itself, not its day records)."""
     ot_records: list[JSON] = field(default_factory=list)
     """Every live OpenTodo occurrence record (``series_id`` set)."""
+    ot_titles: dict[str, str] = field(default_factory=dict)
+    """OpenTodo id -> title of every live task that isn't a record, where it's readable
+    (never the placeholder): the names records of a series are repaired with."""
     ot_project_ids: set[str] = field(default_factory=set)
     projects: ProjectPlan = field(default_factory=ProjectPlan)
     """List/project changes: planned by :meth:`Syncer.collect`, applied after the guards."""
@@ -469,6 +473,34 @@ class Syncer:
                 log.info("would archive OpenTodo project %r: its TickTick list was deleted", name)
         return remote and not dry_run
 
+    def _repair_records(self, w: World, *, dry_run: bool) -> None:
+        """Give records holding the create placeholder their series' title.
+
+        On an encrypted account OpenTodo writes an occurrence record (a habit's day, a
+        repeating task's completion) without a title; an open browser fills it in from the
+        series. One that did while the series held the placeholder keeps it for good, as the
+        sync never writes records otherwise (seen 2026-12-04: three days of a habit hit on
+        2026-11-24). A series that's unreadable, or itself awaiting repair, waits a pass.
+        """
+        for r in w.ot_records:
+            if r.get("title") != PLACEHOLDER or r.get(UNREADABLE):
+                continue
+            title = w.ot_titles.get(str(r["series_id"]))
+            if not title:
+                continue
+            log.info(
+                "%srename the %s record of OpenTodo %r back (it held the create placeholder)",
+                "would " if dry_run else "",
+                r.get("occurrence_date"),
+                title,
+            )
+            if dry_run:
+                continue
+            try:
+                self.ot.update_task(str(r["id"]), {"title": title})
+            except Exception as exc:  # cosmetic: tried again next pass
+                log.warning("could not rename OpenTodo record %s back: %s", r["id"], exc)
+
     def _repair_labels(self, w: World, *, dry_run: bool) -> None:
         """Rename the labels that hold the placeholder back; forget the other created ones.
 
@@ -612,7 +644,14 @@ class Syncer:
                     )
             if raw.get("series_id"):
                 w.ot_records.append(raw)
-            elif raw.get("habit") and raw.get("completed_at") is None and not raw.get(UNREADABLE):
+            elif not _unreadable(raw, "title") and raw.get("title"):
+                w.ot_titles[oid] = str(raw["title"])
+            if (
+                not raw.get("series_id")
+                and raw.get("habit")
+                and raw.get("completed_at") is None
+                and not raw.get(UNREADABLE)
+            ):
                 w.ot_habits[oid] = raw
             if raw.get("series_id") or raw.get("habit"):
                 w.ot.out_of_scope.add(oid)
@@ -796,6 +835,9 @@ class Syncer:
         # Lists and projects change only once the guards have passed. Created, renamed or
         # restored ones change what tasks map to, so the pass then starts over (once).
         if planned is not None and self._apply_projects(w, dry_run=dry_run):
+            # First, as the fresh collect would read a new project still holding the
+            # placeholder as unreadable and leave its tasks for the next pass.
+            self.ot.recheck_creates()
             w = self.collect(dry_run=dry_run)
             res.ot_tasks_read = w.ot_tasks_read
             planned = self._plan_pass(w, res, dry_run=dry_run, allow_bulk=allow_bulk)
@@ -839,6 +881,9 @@ class Syncer:
             res.errors += 1
             log.error("habit sync failed: %s", exc)  # noqa: TRY400
             log.debug("traceback", exc_info=True)
+        self._repair_records(w, dry_run=dry_run)
+        if not dry_run:
+            self.ot.recheck_creates()
 
         if not dry_run:
             if dropped := self.state.drop_orphan_items():

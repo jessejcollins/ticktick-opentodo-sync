@@ -157,6 +157,9 @@ class EncryptedServer:
         self.ids = itertools.count(1)
         self.writes: list[tuple[str, str, Any]] = []
         self.fail_patch = False
+        self.race = False
+        """Play an open browser: right after a create's content is written, save the
+        placeholder over it again (seen 2026-11-22, 0.4 s later)."""
         router.get(f"{OT}/api/v1/me").mock(
             return_value=httpx.Response(
                 200, json={"encryption": {"enabled": True, "keyVersion": 1}}
@@ -184,6 +187,10 @@ class EncryptedServer:
         store = self.data[coll]
         if request.method == "GET" and oid is None:
             return httpx.Response(200, json={coll: [copy.deepcopy(x) for x in store.values()]})
+        if request.method == "GET":
+            if oid not in store:
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            return httpx.Response(200, json=copy.deepcopy(store[oid]))
         body = json.loads(request.content) if request.content else {}
         self.writes.append((request.method, coll, body))
         if request.method == "POST":
@@ -196,8 +203,13 @@ class EncryptedServer:
         if request.method == "PATCH":
             if self.fail_patch:
                 return httpx.Response(400, json={"error": {"code": "bad_request"}})
+            raced = [f for f in CONTENT[coll][1] if store[oid].get(f) == PLACEHOLDER]
             store[oid] |= body
-            return httpx.Response(200, json=store[oid])
+            resp = httpx.Response(200, json=copy.deepcopy(store[oid]))
+            if self.race:  # the browser's save lands after the sync's PATCH
+                for f in raced:
+                    store[oid][f] = self.key.seal(CONTENT[coll][0], oid, f, PLACEHOLDER)
+            return resp
         if request.method == "DELETE":
             store[oid]["deleted_at"] = 1
             return httpx.Response(204)
@@ -236,11 +248,19 @@ def server() -> Iterator[EncryptedServer]:
         yield EncryptedServer(router)
 
 
-def client(**secrets: str) -> OpenTodo:
+def client(
+    sleeps: list[float] | None = None,
+    *,
+    passphrase: str | None = None,
+    recovery_key: str | None = None,
+) -> OpenTodo:
     return OpenTodo(
         Http("OpenTodo", OT, "tok", min_interval=0),
+        passphrase=passphrase,
+        recovery_key=recovery_key,
         unlock_passphrase=lambda r, p: e2ee.unlock_with_passphrase(r, p, min_iterations=1000),
-        **secrets,
+        sleep=(sleeps if sleeps is not None else []).append,
+        clock=lambda: 100.0,
     )
 
 
@@ -428,6 +448,65 @@ def test_browser_saving_the_placeholder_is_repaired(
     res = syncer.run(dry_run=False)
     assert not res.changed and res.ok, res.summary()
     assert len(tt.writes) == tt_writes
+    state.close()
+
+
+def test_browser_race_on_create_is_rewritten_in_the_same_pass(server: EncryptedServer) -> None:
+    """2026-12-04: ten tasks created while a browser had OpenTodo open all showed the
+    placeholder until the next pass repaired them."""
+    sleeps: list[float] = []
+    ot = client(sleeps, passphrase=PASSPHRASE)
+    ot.begin_pass()
+    server.race = True
+    task = ot.create_task({"title": "Secret", "description": "notes"}, idempotency_key="k")
+    gone = ot.create_task({"title": "Gone"}, idempotency_key="k2")
+    ot.create_project("Work")
+    ot.create_label("home")
+    ot.delete_task(gone["id"])
+    assert {t["title"] for t in server.plain("tasks")} == {PLACEHOLDER}
+
+    assert ot.recheck_creates() == 3
+    assert sleeps == [3.0]  # a few seconds after the last create
+    plain = {t["id"]: t for t in server.plain("tasks")}
+    assert (plain[task["id"]]["title"], plain[task["id"]]["description"]) == ("Secret", "notes")
+    assert plain[gone["id"]]["title"] == PLACEHOLDER  # deleted meanwhile: left alone
+    assert [p["name"] for p in server.plain("projects")] == ["Work"]
+    assert [x["name"] for x in server.plain("labels")] == ["home"]
+    assert all(e2ee.is_ciphertext(v) for v in server.all_values() if v is not None)
+    writes = len(server.writes)
+    assert ot.recheck_creates() == 0  # each create is checked once
+    assert len(server.writes) == writes
+
+
+def test_recheck_only_reads_creates_that_kept_their_content(server: EncryptedServer) -> None:
+    sleeps: list[float] = []
+    ot = client(sleeps, passphrase=PASSPHRASE)
+    ot.begin_pass()
+    ot.create_task({"title": "Secret"}, idempotency_key="k")
+    writes = len(server.writes)
+    assert ot.recheck_creates() == 0
+    assert len(server.writes) == writes
+    assert sleeps == [3.0]
+
+
+def test_browser_race_is_fixed_in_the_same_pass(server: EncryptedServer, tmp_path: Path) -> None:
+    tt = FakeTickTick()
+    work = tt.add_project("Work")
+    tt.add_task("Clean the gutters", work, content="the good one", tags=["Home"])
+    state = State(tmp_path / "s.db")
+    server.race = True
+    syncer = Syncer(tt, client(passphrase=PASSPHRASE), state)
+
+    res = syncer.run(dry_run=False)
+    assert res.ok and res.ot.created == 1, res.summary()
+    assert [(t["title"], t["description"]) for t in server.plain("tasks")] == [
+        ("Clean the gutters", "the good one")
+    ]
+    assert [p["name"] for p in server.plain("projects")] == ["Work"]
+    assert [x["name"] for x in server.plain("labels")] == ["home"]
+
+    res = syncer.run(dry_run=False)
+    assert not res.changed and res.ok, res.summary()
     state.close()
 
 

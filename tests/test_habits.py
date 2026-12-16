@@ -13,7 +13,6 @@ from fakes import FakeOpenTodo, FakeTickTick, deny_writes
 
 from ticktick_opentodo_sync.habit_history import META_MOVED, HistoryResult
 from ticktick_opentodo_sync.habit_sync import META_PROJECT
-from ticktick_opentodo_sync.http import ApiError
 from ticktick_opentodo_sync.habits import (
     DKind,
     HabitDef,
@@ -31,6 +30,7 @@ from ticktick_opentodo_sync.habits import (
     tt_done_days,
     window,
 )
+from ticktick_opentodo_sync.http import ApiError
 from ticktick_opentodo_sync.opentodo import PLACEHOLDER
 from ticktick_opentodo_sync.state import State, habit_refused
 from ticktick_opentodo_sync.sync import PassResult, Syncer

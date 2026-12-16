@@ -192,11 +192,7 @@ def tt_done_days(docs: Iterable[JSON]) -> set[tuple[str, str]]:
                 latest[day].get("opTime") or ""
             ):
                 latest[day] = c
-        out |= {
-            (str(doc.get("habitId")), day)
-            for day, c in latest.items()
-            if _checked(c)
-        }
+        out |= {(str(doc.get("habitId")), day) for day, c in latest.items() if _checked(c)}
     return out
 
 

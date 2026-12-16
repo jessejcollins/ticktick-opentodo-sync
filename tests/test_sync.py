@@ -768,6 +768,133 @@ def test_match_existing_then_ticktick_wins(env: Env) -> None:
     env.assert_quiet()
 
 
+def _switch_state(env: Env, path: Path) -> None:
+    env.state.close()
+    env.state = State(path)
+
+
+def test_old_location_pairs_what_was_synced_elsewhere(env: Env, tmp_path: Path) -> None:
+    """Synced from one machine, moved to another, then started on the first again: every task
+    and checklist item made in between was copied over in both apps."""
+    _, report = seed(env)
+    work = env.tt.tasks[report]["projectId"]
+    old = tmp_path / "old-location.db"
+    with sqlite3.connect(old) as copy:
+        env.state.db.backup(copy)
+
+    # Meanwhile, on the other machine: changes on both sides, synced.
+    home = env.tt.add_project("Home")
+    env.tt.add_task("Paint fence", home, content="white", priority=3)
+    env.tt.add_task("Book hotel", parentId=env.tt.add_task("Plan trip", work))
+    _checklist(env)
+    env.ot.add_task("Call plumber", None)
+    env.tt.tasks[report]["title"] = "Q4 report"
+    env.run()
+    env.run()
+    env.assert_quiet()
+    newer = tmp_path / "state.db"
+    count = len(env.tt.tasks), len(env.ot.live())
+    pairs = {(p.tt_id, p.ot_id) for p in env.state.pairs()}
+    items = {(p.tt_id, p.ot_id) for p in env.state.pairs("item_pairs")}
+    assert len(pairs) == 7 and len(items) == 3
+
+    _switch_state(env, old)
+    writes = len(env.tt.writes), len(env.ot.writes)
+    assert env.run(dry_run=True).ok
+    assert env.state.pair_count() == 2  # nothing recorded by a dry run
+    assert env.run().ok
+    assert (len(env.tt.writes), len(env.ot.writes)) == writes  # both agree: only recorded
+    assert (len(env.tt.tasks), len(env.ot.live())) == count
+    assert {(p.tt_id, p.ot_id) for p in env.state.pairs()} == pairs
+    assert {(p.tt_id, p.ot_id) for p in env.state.pairs("item_pairs")} == items
+    env.assert_quiet()
+
+    # A real edit still goes through the new pair, in both directions.
+    env.ot_by_title("Paint fence")["description"] = "blue"
+    env.tt.tasks[report]["priority"] = 1
+    res = env.run()
+    assert res.tt.updated == res.ot.updated == 1, res.summary()
+    env.assert_quiet()
+    _switch_state(env, newer)  # and back once more
+    assert env.run().ok
+    assert (len(env.tt.tasks), len(env.ot.live())) == count
+
+
+def test_twins_that_differ_follow_ticktick(env: Env) -> None:
+    seed(env)
+    env.tt.add_task("Buy paint", content="green")
+    env.ot.add_task("Buy paint", None, description="blue")
+    res = env.run()
+    assert res.ok and res.ot.updated == 1 and not res.ot.created and not res.tt.created
+    assert env.ot_by_title("Buy paint")["description"] == "green"
+    env.assert_quiet()
+
+
+def test_child_task_of_a_checklist_is_paired(env: Env) -> None:
+    """New OpenTodo subtasks of a checklist read as items, but this one is a child task's."""
+    tid = _checklist(env)
+    env.tt.add_task("Buy adapter", parentId=tid)
+    env.ot.add_task("Buy adapter", None, parent_id=env.ot_by_title("Pack")["id"])
+    res = env.run()
+    assert res.ok and not res.changed, res.summary()
+    assert "Buy adapter" not in tt_items(env, tid)
+    assert len([t for t in env.ot.live() if t["title"] == "Buy adapter"]) == 1
+    env.assert_quiet()
+
+
+def test_ambiguous_twins_are_left_alone(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    seed(env)
+    parent = env.tt.add_task("Call", content="Ann")
+    env.tt.add_task("Find number", parentId=parent)
+    other = env.tt.add_task("Call", content="Bob")
+    env.ot.add_task("Call", None, description="Cy")
+    syncer = Syncer(env.tt, env.ot, env.state)
+    writes = len(env.tt.writes), len(env.ot.writes)
+    with caplog.at_level(logging.WARNING):
+        assert syncer.run(dry_run=False).ok
+        assert syncer.run(dry_run=False).ok
+    assert caplog.text.count("tasks named 'Call' in 'Inbox' not synced") == 1  # once
+    assert (len(env.tt.writes), len(env.ot.writes)) == writes
+
+    del env.tt.tasks[other]  # one each: clear again
+    res = env.run()
+    assert res.ok and res.ot.updated == 1 and res.ot.created == 1, res.summary()
+    assert env.ot_by_title("Call")["description"] == "Ann"
+    assert env.ot_by_title("Find number")["parent_id"] == env.ot_by_title("Call")["id"]
+    env.assert_quiet()
+
+
+def test_create_whose_pair_was_lost_is_paired_next_pass(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Killed between the create and recording it: one duplicate was made on each side."""
+    seed(env)
+    env.ot.add_task("Call plumber", None)
+
+    def killed(*_: object, **__: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(State, "put_pair", killed)
+    with pytest.raises(sqlite3.OperationalError):
+        env.run()
+    monkeypatch.undo()
+    res = env.run()
+    assert res.ok and not res.changed, res.summary()
+    assert [t["title"] for t in env.tt.tasks.values()].count("Call plumber") == 1
+    assert [t["title"] for t in env.ot.live()].count("Call plumber") == 1
+    env.assert_quiet()
+
+
+def test_no_pairs_are_recorded_by_a_blocked_pass(env: Env) -> None:
+    seed(env)
+    env.tt.add_task("Buy paint")
+    env.ot.add_task("Buy paint", None)
+    env.max_destructive = 0
+    env.ot.delete_task(env.ot_by_title("Inbox thing")["id"])
+    assert env.run().blocked
+    assert env.state.pair_count() == 2
+
+
 def test_inbox_endpoint_404_degrades(env: Env) -> None:
     from ticktick_opentodo_sync.http import ApiError
 

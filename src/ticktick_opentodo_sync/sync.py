@@ -194,6 +194,12 @@ class World:
     tt_lists_alive: set[str] = field(default_factory=set)
     """TickTick lists a looked-up task was found in: they exist, listed or not."""
     ot_tasks_read: int = 0
+    new_pairs: list[Pair] = field(default_factory=list)
+    """Pairs found this pass (:meth:`Syncer._pair_twins`), in ``pairs`` already; recorded once
+    the guards have passed. ``new_item_pairs`` likewise."""
+    new_item_pairs: list[Pair] = field(default_factory=list)
+    ambiguous: list[tuple[str, str]] = field(default_factory=list)
+    """(project key, title) of tasks on both sides that can't be told apart: left alone."""
 
 
 class SyncRefusedError(Exception):
@@ -230,7 +236,7 @@ class Syncer:
         self.run_id = str(now_ms())
         self._deferrals: dict[str, int] = {}
         """TickTick id -> passes in a row its write was deferred, as of the last pass."""
-        self._habit_notes: set[str] = set()
+        self._noted: set[str] = set()
         """The habit sync's once-per-process warnings: it's rebuilt every pass, this isn't."""
 
     # --- fetch ------------------------------------------------------------------------
@@ -324,7 +330,10 @@ class Syncer:
         self._resolve_missing_tt(world, in_scope)
         self._adopt_children(world, in_scope)
         self._refresh_tt_projects(world, dry_run=dry_run)
+        self._pair_twins(world)  # parents first: their subtasks are read through the pair
         self._collect_subtasks(world, children, in_scope)
+        self._pair_twins(world)
+        self._pair_item_twins(world)
         self._hold_retiring(world)
         return world
 
@@ -679,6 +688,84 @@ class Syncer:
                 w.ot.tasks[oid] = task
         return children
 
+    @staticmethod
+    def _pair_twins(w: World) -> None:
+        """Pair unpaired tasks that are on both sides already (:func:`engine.match_twins`).
+
+        TickTick wins: its side reads as changed, so the plan copies it over, or just records
+        the pair when both agree. Ambiguous ones are left alone, with their subtasks.
+        """
+        m = engine.match_twins(w.pairs.values(), w.tt, w.ot)
+        for tt_id, ot_id in m.matches:
+            pair = Pair(
+                tt_id=tt_id,
+                ot_id=ot_id,
+                tt_hash="",
+                ot_hash=w.ot.tasks[ot_id].content_hash(),
+                tt_project=str(w.tt_raw[tt_id].get("projectId")),
+            )
+            w.pairs[tt_id] = pair
+            w.new_pairs.append(pair)
+            w.mapper.link_task(tt_id, ot_id)
+        w.ambiguous.extend(m.ambiguous)
+        held = set(m.tt_held)
+        held |= {tid for tid, t in w.tt.tasks.items() if t.parent in held}
+        for snap, ids in ((w.tt, held), (w.ot, set(m.ot_held))):
+            snap.out_of_scope |= ids
+            for task_id in ids:
+                del snap.tasks[task_id]
+
+    @staticmethod
+    def _pair_item_twins(w: World) -> None:
+        m = engine.match_twins(w.item_pairs.values(), w.tt_items, w.ot_items, items=True)
+        for tt_id, ot_id in m.matches:
+            pair = Pair(
+                tt_id=tt_id,
+                ot_id=ot_id,
+                tt_hash="",
+                ot_hash=w.ot_items.tasks[ot_id].content_hash(),
+                tt_project=w.tt_items.tasks[tt_id].project,
+            )
+            w.item_pairs[tt_id] = pair
+            w.new_item_pairs.append(pair)
+
+    def _record_new_pairs(self, w: World, *, dry_run: bool) -> None:
+        """Before the pass writes: a pair that isn't recorded would be found again anyway."""
+        for pair in w.new_pairs:
+            log.info(
+                "%spair %s: already on both sides",
+                "DRY-RUN would " if dry_run else "",
+                self._label(w, w.tt.tasks[pair.tt_id]),
+            )
+            if not dry_run:
+                self.state.put_pair(pair)
+        if w.new_item_pairs:
+            log.info(
+                "%spair %d checklist item(s): already on both sides",
+                "DRY-RUN would " if dry_run else "",
+                len(w.new_item_pairs),
+            )
+        if not dry_run:
+            for pair in w.new_item_pairs:
+                self.state.put_pair(pair, table=ITEMS)
+
+    @staticmethod
+    def _label(w: World, t: Task) -> str:
+        return f"{t.title!r} in {w.project_names.get(t.project, t.project)!r}"
+
+    def _warn_ambiguous(self, w: World) -> None:
+        """Once per process: the loop runs every few minutes."""
+        for project, title in w.ambiguous:
+            key = f"ambiguous-task:{project}:{title}"
+            if key not in self._noted:
+                self._noted.add(key)
+                log.warning(
+                    "tasks named %r in %r not synced: new in both apps, and which belongs to "
+                    "which isn't clear; rename or delete the extra ones",
+                    title,
+                    w.project_names.get(project, project),
+                )
+
     def _items_in_scope(self, w: World, tt_parent: str) -> bool:
         """Checklist items sync only while the parent is open, paired and in scope on both sides."""
         tt_task = w.tt.tasks.get(tt_parent)
@@ -696,6 +783,9 @@ class Syncer:
         """OpenTodo subtasks become items or subtasks; TickTick checklist items are read."""
         item_ot_ids = {p.ot_id: p for p in w.item_pairs.values()}
         task_ot_ids = {p.ot_id for p in w.pairs.values()}
+        new_tt_subtasks = {
+            (t.parent, t.title) for tid, t in w.tt.tasks.items() if t.parent and tid not in w.pairs
+        }
         for raw in children:
             oid, parent_ot = str(raw["id"]), str(raw["parent_id"])
             snap = w.ot_items if oid in item_ot_ids else w.ot
@@ -707,7 +797,11 @@ class Syncer:
             parent_raw = w.ot_raw.get(parent_ot)
             kind = (w.tt_raw.get(parent_tt or "") or {}).get("kind")
             is_item = oid in item_ot_ids or (
-                oid not in task_ot_ids and parent_tt is not None and kind == "CHECKLIST"
+                oid not in task_ot_ids
+                and parent_tt is not None
+                and kind == "CHECKLIST"
+                # A checklist can have child tasks too: this may be the copy of one.
+                and (parent_tt, norm_title(raw.get("title"))) not in new_tt_subtasks
             )
             if (
                 parent_raw is None  # parent out of scope
@@ -849,6 +943,8 @@ class Syncer:
 
         if not dry_run and (actions or item_actions):
             self.state.check_writable()
+        self._record_new_pairs(w, dry_run=dry_run)
+        self._warn_ambiguous(w)
         self._deferrals = self.state.get_meta_json(DEFERRED) or {}
         for a in actions:
             self._apply(a, w, res, dry_run=dry_run)
@@ -866,7 +962,7 @@ class Syncer:
                 now_ms=self.now_ms,
                 run_id=self.run_id,
                 max_destructive=self.max_destructive,
-                noted=self._habit_notes,
+                noted=self._noted,
             ).run(
                 w.ot_habits,
                 w.ot_records,
@@ -906,7 +1002,7 @@ class Syncer:
             if open_ot:
                 res.refused = (
                     f"no task pairs yet but OpenTodo already has {open_ot} open task(s); "
-                    "syncing now would duplicate them. "
+                    "syncing now could duplicate them. "
                     "Empty OpenTodo or run --match-existing first."
                 )
                 log.error("%s", res.refused)
@@ -1639,45 +1735,38 @@ class Syncer:
 
     def match_existing(self, *, dry_run: bool) -> engine.MatchResult:
         w = self.collect(dry_run=dry_run)
-        m = engine.match_existing(w.pairs.values(), w.tt, w.ot)
-
-        def label(snap: Snapshot, task_id: str) -> str:
-            t = snap.tasks[task_id]
-            return f"{t.title!r} in {w.project_names.get(t.project, t.project)!r}"
-
+        paired_ot = {p.ot_id for p in w.pairs.values()}
+        m = engine.MatchResult(
+            matches=[(p.tt_id, p.ot_id) for p in w.new_pairs],
+            tt_unmatched=[
+                i for i, t in sorted(w.tt.tasks.items()) if i not in w.pairs and not t.completed
+            ],
+            ot_unmatched=[
+                i for i, t in sorted(w.ot.tasks.items()) if i not in paired_ot and not t.completed
+            ],
+            ambiguous=w.ambiguous,
+        )
         log.info("match-existing: %d pair(s) by project + exact title", len(m.matches))
         for tt_id in m.tt_unmatched:
             log.info(
                 "  unmatched TickTick task (sync would create it in OpenTodo): %s",
-                label(w.tt, tt_id),
+                self._label(w, w.tt.tasks[tt_id]),
             )
         for ot_id in m.ot_unmatched:
             log.warning(
                 "  unmatched OpenTodo task (sync would create it in TickTick): %s",
-                label(w.ot, ot_id),
+                self._label(w, w.ot.tasks[ot_id]),
             )
         for project, title in m.ambiguous:
             log.warning(
-                "  ambiguous title %r in %r (duplicates; not paired)",
+                "  ambiguous title %r in %r (several, and they differ; not paired or synced)",
                 title,
                 w.project_names.get(project, project),
             )
-
+        self._record_new_pairs(w, dry_run=dry_run)
         if dry_run:
             log.info("DRY-RUN: nothing recorded")
             return m
-        for tt_id, ot_id in m.matches:
-            # Empty TickTick hash => next sync sees "changed in TickTick" and TickTick wins.
-            self.state.put_pair(
-                Pair(
-                    tt_id=tt_id,
-                    ot_id=ot_id,
-                    tt_hash="",
-                    ot_hash=w.ot.tasks[ot_id].content_hash(),
-                    tt_project=str(w.tt_raw[tt_id].get("projectId")),
-                    base=None,
-                )
-            )
         self.state.set_meta("matched_existing", "1")
         return m
 

@@ -11,7 +11,9 @@ from typing import Any
 import pytest
 from fakes import FakeOpenTodo, FakeTickTick, deny_writes
 
+from ticktick_opentodo_sync.habit_history import META_MOVED, HistoryResult
 from ticktick_opentodo_sync.habit_sync import META_PROJECT
+from ticktick_opentodo_sync.http import ApiError
 from ticktick_opentodo_sync.habits import (
     DKind,
     HabitDef,
@@ -94,6 +96,19 @@ def test_habit_ot_round_trip() -> None:
         body = habit_to_ot(h)
         assert body["habit"] is True
         assert habit_from_ot(body | {"id": "o"}) == h
+
+
+def test_old_check_ins_without_a_status_count_by_value() -> None:
+    """TickTick's check-ins from 2019 and early 2020 carry no status (seen 2026-12-15)."""
+    checkins = [
+        {"stamp": 20190228, "status": None, "value": 1.0, "goal": 1.0},
+        {"stamp": 20190301, "value": 1.0, "goal": 1.0},
+        {"stamp": 20190302, "status": None, "value": 0.0, "goal": 1.0},
+        {"stamp": 20190303, "status": 0, "value": 1.0, "goal": 1.0},  # a status wins
+        {"stamp": 20190304},
+    ]
+    done = tt_done_days([{"habitId": "h", "checkins": checkins}])
+    assert done == {("h", "2019-02-28"), ("h", "2019-03-01")}
 
 
 def test_done_days() -> None:
@@ -210,6 +225,10 @@ class Env:
         res = Syncer(self.tt, self.ot, self.state, now_ms=lambda: NOW).run(dry_run=dry_run)
         assert res.ok, res.summary()
         return res
+
+    def import_history(self, *, dry_run: bool = False) -> HistoryResult:
+        syncer = Syncer(self.tt, self.ot, self.state, now_ms=lambda: NOW)
+        return syncer.import_habit_history(dry_run=dry_run)
 
     def quiet(self) -> None:
         tt_w, ot_w = len(self.tt.writes), len(self.ot.writes)
@@ -567,3 +586,147 @@ def test_skipped_today_is_left_alone(env: Env) -> None:
     env.quiet()  # skipped stays in OpenTodo, and the habit isn't pulled back to today
     assert habit["due"] == {"date": "2026-11-25"}
     assert env.tt_days(hid) == [20261120]
+
+
+# --- history import (--import-habit-history) -------------------------------------------------
+
+
+def _synced_habit(env: Env) -> str:
+    """A habit already synced (since 2026-11-20), with check-ins from before the window."""
+    hid = env.tt.add_habit("Read")
+    for stamp in (20190228, 20190301, 20240229, 20261025, 20261120):
+        env.tt.checkins[(hid, stamp)] = 2
+    env.tt.checkins[(hid, 20200101)] = 0
+    env.run()
+    assert env.ot_days(env.ot_habit("Read")) == ["2026-11-20"]
+    env.ot.writes.clear()
+    env.tt.writes.clear()
+    return hid
+
+
+HISTORY = ["2019-02-28", "2019-03-01", "2024-02-29", "2026-10-25"]
+
+
+def test_history_import_into_a_habit_already_synced(env: Env) -> None:
+    hid = _synced_habit(env)
+    res = env.import_history()
+    assert (res.imported, res.refused, res.errors) == (4, 0, 0)
+    habit = env.ot_habit("Read")
+    assert env.ot_days(habit) == [*HISTORY, "2026-11-20"]
+    assert habit["due"] == {"date": "2026-11-24"}  # back where it was
+    assert env.state.get_meta(META_MOVED) is None
+    assert env.tt.writes == []
+    # Two moves and one request per check-in.
+    assert len(env.ot.writes) == 6
+
+    env.quiet()  # the sync leaves the old days alone
+    env.ot.writes.clear()
+    assert env.import_history().imported == 0  # nothing twice
+    assert env.ot.writes == []
+    assert env.tt_days(hid) == [20190228, 20190301, 20240229, 20261025, 20261120]
+
+
+def test_history_import_dry_run_writes_nothing(env: Env) -> None:
+    _synced_habit(env)
+    assert env.import_history(dry_run=True).imported == 4
+    assert env.ot.writes == [] and env.tt.writes == []
+
+
+def test_history_import_needs_synced_habits(env: Env, caplog: pytest.LogCaptureFixture) -> None:
+    hid = env.tt.add_habit("Read")
+    env.tt.checkins[(hid, 20190228)] = 2
+    assert env.import_history().imported == 0
+    assert env.ot.writes == []
+    assert "run a normal sync first" in caplog.text
+
+
+def test_history_import_leaves_recorded_and_refused_days(env: Env) -> None:
+    """A day skipped in OpenTodo stays skipped; one outside the schedule stays in TickTick."""
+    hid = _synced_habit(env)
+    habit = env.ot_habit("Read")
+    skipped = _record(env, habit, "2024-02-29")
+    env.ot.tasks_[skipped]["skipped"] = True
+    env.ot.unscheduled.add("2026-10-25")
+    res = env.import_history()
+    assert (res.imported, res.refused, res.errors) == (2, 1, 0)
+    assert env.ot.tasks_[skipped]["skipped"] is True
+    assert env.ot_days(habit) == [*HISTORY[:3], "2026-11-20"]
+    assert env.tt_days(hid) == [20190228, 20190301, 20240229, 20261025, 20261120]
+
+
+def test_history_import_of_a_habit_left_on_an_old_day(env: Env) -> None:
+    """Its date is before some of the days to import, which OpenTodo reads as upcoming."""
+    _synced_habit(env)
+    habit = env.ot_habit("Read")
+    habit["due"] = {"date": "2023-01-01"}
+    assert env.import_history().imported == 4
+    assert env.ot_days(habit) == [*HISTORY, "2026-11-20"]
+    env.run()
+    assert habit["due"] == {"date": "2026-11-24"}
+
+
+def test_history_import_offers_refused_days_again(env: Env) -> None:
+    hid = _synced_habit(env)
+    env.tt.checkins[(hid, 20261115)] = 2  # before the habit's first day in OpenTodo
+    env.run()
+    assert habit_refused(env.state) == {(hid, "2026-11-15")}
+    env.import_history()
+    env.run()
+    assert "2026-11-15" in env.ot_days(env.ot_habit("Read"))
+    env.quiet()
+
+
+def test_history_import_skips_habits_with_a_set_number_of_times(env: Env) -> None:
+    """OpenTodo would end the habit once it holds that many records."""
+    _synced_habit(env)
+    env.ot_habit("Read")["recurrence"] = "every day for 30 times"
+    assert env.import_history().imported == 0
+    assert env.ot.writes == []
+
+
+def test_killed_history_import_is_undone_by_the_next_pass(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _synced_habit(env)
+    habit = env.ot_habit("Read")
+
+    class Killed(BaseException):
+        pass
+
+    update = env.ot.update_task
+
+    def dies(task_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        if body["due"]["date"] == "2026-11-24":
+            raise Killed
+        return update(task_id, body)
+
+    monkeypatch.setattr(env.ot, "update_task", dies)
+    with pytest.raises(Killed):
+        env.import_history()
+    assert habit["due"] != {"date": "2026-11-24"}
+    monkeypatch.undo()
+
+    env.run()
+    assert habit["due"] == {"date": "2026-11-24"}
+    assert env.state.get_meta(META_MOVED) is None
+    assert env.import_history().imported == 3  # carries on
+    assert env.ot_days(habit) == [*HISTORY, "2026-11-20"]
+
+
+def test_history_import_stops_when_opentodo_is_down(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _synced_habit(env)
+    log_habit, calls = env.ot.log_habit, 0
+
+    def down(*args: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise ApiError("OpenTodo", "POST", "log", 502, "bad gateway")
+        return log_habit(*args)
+
+    monkeypatch.setattr(env.ot, "log_habit", down)
+    res = env.import_history()
+    assert (res.imported, res.errors) == (1, 3)
+    assert env.ot_habit("Read")["due"] == {"date": "2026-11-24"}

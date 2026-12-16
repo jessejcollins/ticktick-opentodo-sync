@@ -2,6 +2,7 @@
 
     ticktick-opentodo-sync [--dry-run|--apply] [--loop [SECONDS]] [--allow-bulk]
     ticktick-opentodo-sync --match-existing [--dry-run|--apply]
+    ticktick-opentodo-sync --import-habit-history [--dry-run|--apply]
     ticktick-opentodo-sync --status | --health | --recurrence-report
 
 Exit codes: 0 ok, 1 errors, 2 bad config, 3 blocked (bulk guard / first-sync guard / lock).
@@ -82,6 +83,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--match-existing",
         action="store_true",
         help="one-time: pair existing tasks by project + exact title, then exit",
+    )
+    cmd.add_argument(
+        "--import-habit-history",
+        action="store_true",
+        help="one-time: copy all older TickTick habit check-ins to OpenTodo, then exit",
     )
     cmd.add_argument(
         "--recurrence-report",
@@ -227,6 +233,27 @@ def _one_pass(cfg: Config, syncer: Syncer, args: argparse.Namespace, dry_run: bo
     return EXIT_ERROR if result.errors else EXIT_OK
 
 
+def _import_habit_history(cfg: Config, syncer: Syncer, dry_run: bool) -> int:
+    try:
+        with file_lock(cfg.lock_path, timeout=120):
+            res = syncer.import_habit_history(dry_run=dry_run)
+    except TimeoutError as exc:
+        log.warning("%s; try again in a moment", exc)
+        return EXIT_BLOCKED
+    except Exception as exc:
+        log.error("habit history import failed: %s", exc)  # noqa: TRY400
+        log.debug("traceback", exc_info=True)
+        return EXIT_ERROR
+    log.info(
+        "%shabit history: imported=%d refused=%d errors=%d",
+        "DRY-RUN " if dry_run else "",
+        res.imported,
+        res.refused,
+        res.errors,
+    )
+    return EXIT_ERROR if res.errors else EXIT_OK
+
+
 def _loop(cfg: Config, syncer: Syncer, args: argparse.Namespace, dry_run: bool) -> int:
     interval = cfg.interval if args.loop is None or args.loop < 0 else max(args.loop, 60)
     cfg = dataclasses.replace(cfg, interval=interval)
@@ -369,6 +396,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             with file_lock(cfg.lock_path, timeout=120):
                 syncer.match_existing(dry_run=dry_run)
             return EXIT_OK
+        if args.import_habit_history:
+            return _import_habit_history(cfg, syncer, dry_run)
         if args.recurrence_report:
             for line in syncer.recurrence_report().lines():
                 log.info("%s", line)

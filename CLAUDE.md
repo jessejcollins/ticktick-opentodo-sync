@@ -97,6 +97,7 @@ ticktick-opentodo-sync/
     engine.py              # pure diff + sync rules above
     habits.py              # pure habit mapping + planning (definitions, daily check-ins)
     habit_sync.py          # habit orchestration, run after the task pass
+    habit_history.py       # one-time import of older check-ins (--import-habit-history)
     sync.py                # orchestration: fetch, plan, guard, apply, record
   tests/                   # pytest; in-memory fakes and respx; engine and habit planning tests are pure
   docs/api-notes.md
@@ -171,6 +172,11 @@ Settled answers from the build. Dates are when they were decided or learned.
   - Pairing by name (2026-11-25). After a state reset every habit is unpaired; copying them doubled each one on both sides, and TickTick habits can't be deleted through the API. The old "Habits" project, unknown without its meta, became a TickTick list.
     - Unpaired habits with the same name on both sides are paired instead (`match_habits`, TickTick wins). A name on both sides that isn't unique on one is left alone with a warning.
     - Without `ot_habits_project`, a live project named "Habits" that holds open habits, and isn't paired with a TickTick list, is taken as the habits project again (a list called "Habits" keeps its project, 2026-11-26). Collect therefore fetches OpenTodo's tasks before reconciling projects.
+  - Older check-ins (2026-12-15): `--import-habit-history` copies every TickTick check-in from before the window to OpenTodo, once, for habits already paired (so it works on new and running installs alike). The regular sync stays at 30 days.
+    - It only adds, and only in OpenTodo: no guard applies, a day with any record there (a skipped one too) is left alone, and rerunning it resumes. Its days never enter `habit_days`.
+    - OpenTodo takes a past day only from the habit's first day (its due or oldest record) up to its due. So the habit is moved to its oldest check-in, that day is logged, and its date is put back; every day in between is then one request. The due to put back is in meta `habit_moved` meanwhile: the next pass undoes an import killed at that point.
+    - TickTick check-ins from 2019 and early 2020 have no `status`; they count as done by `value` ≥ `goal`.
+    - Habits with a `for N times` rule are skipped: OpenTodo counts the records and would end them.
   - Not synced: archiving/graduating and deleting (TickTick's API can't delete a habit), amount habits and targets ("3 times a week"); they're left alone with a warning. Clearing more check-ins than the bulk limit, in either app, blocks the habit pass. OpenTodo's side counts too: one empty check-in answer from TickTick read as every synced day un-checked (2026-11-25).
 - **Not possible with TickTick's Open API (checked 2026-11-24):**
   - **Filters ↔ Views:** the Open API has no saved-filter endpoints (only an ad-hoc `/task/filter` query). OpenTodo Views (`/api/v1/views`) would be easy; TickTick is the blocker.

@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 from . import engine, recurrence
 from .engine import Action, Kind, Pair, Snapshot
+from .habit_history import HabitHistory, HistoryResult, put_back_moved
 from .habit_sync import HABITS_PROJECT, META_PROJECT, HabitSync
 from .http import ApiError
 from .mapping import (
@@ -825,11 +826,18 @@ class Syncer:
             log.warning("skipping %s task %s: cannot normalize (%s)", side, task_id, exc)
             return None
 
+    def _collect_settled(self, *, dry_run: bool) -> World:
+        """:meth:`collect`, once any habit a killed history import left moved is back."""
+        w = self.collect(dry_run=dry_run)
+        if not dry_run and put_back_moved(self.ot, self.state):
+            w = self.collect(dry_run=dry_run)
+        return w
+
     # --- run --------------------------------------------------------------------------
 
     def run(self, *, dry_run: bool, allow_bulk: bool = False) -> PassResult:
         res = PassResult(dry_run=dry_run)
-        w = self.collect(dry_run=dry_run)
+        w = self._collect_settled(dry_run=dry_run)
         res.ot_tasks_read = w.ot_tasks_read
         planned = self._plan_pass(w, res, dry_run=dry_run, allow_bulk=allow_bulk)
         # Lists and projects change only once the guards have passed. Created, renamed or
@@ -1636,6 +1644,14 @@ class Syncer:
         return rep
 
     # --- one-time pairing -------------------------------------------------------------
+
+    def import_habit_history(self, *, dry_run: bool) -> HistoryResult:
+        """One-time: TickTick check-ins older than the habit sync's window, to OpenTodo."""
+        w = self._collect_settled(dry_run=dry_run)
+        history = HabitHistory(
+            self.tt, self.ot, self.state, timezone=w.mapper.default_tz, now_ms=self.now_ms
+        )
+        return history.run(w.ot_habits, w.ot_records, dry_run=dry_run)
 
     def match_existing(self, *, dry_run: bool) -> engine.MatchResult:
         w = self.collect(dry_run=dry_run)

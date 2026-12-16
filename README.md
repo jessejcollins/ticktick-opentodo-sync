@@ -30,7 +30,7 @@ Everything below syncs both ways.
 | Repeating tasks | repeat rules | recurrence | Completing one occurrence in either app is recorded as a completion in the other |
 | Subtasks | checklist items and child tasks | subtasks | One level deep |
 | Reminders | reminders | relative reminders | "At due time", "30 minutes before", "the day before at 9:00"… |
-| Habits | habits and daily check-ins | habits and their days | Check-ins of the last 30 days; TickTick habits go to an OpenTodo project called **Habits** |
+| Habits | habits and daily check-ins | habits and their days | Check-ins of the last 30 days, and older ones with a [one-time import](#importing-older-habit-check-ins); TickTick habits go to an OpenTodo project called **Habits** |
 | Deletions | deleted tasks | tasks moved to the Trash | Protected by a bulk-delete guard |
 
 OpenTodo's [end-to-end encryption](#opentodo-end-to-end-encryption) is supported.
@@ -103,6 +103,8 @@ OpenTodo should start **empty**: the sync seeds it from TickTick. If OpenTodo al
    A large account takes a few minutes, because requests are spaced 0.3 s apart.
 
 3. **Check.** Make a few edits in both apps and run `--apply` again. A run with no edits in between should report all zeros.
+
+   If you want your whole habit history in OpenTodo, not just the last 30 days, [import it](#importing-older-habit-check-ins) now or any time later.
 
 4. **Start the loop.** Set `TICKTICK_OPENTODO_SYNC_DRY_RUN=false` in `.env`, then:
 
@@ -224,7 +226,7 @@ So are overwrites of TickTick tasks, through `TICKTICK_OPENTODO_SYNC_MAX_UPDATES
   - A new list is never paired with an archived project.
 - **Subtasks:** TickTick checklist items appear in OpenTodo as subtasks, ticked items as completed ones, and TickTick child tasks as OpenTodo subtasks. Titles and ticks sync both ways, as do adding and deleting. A subtask added in OpenTodo becomes a checklist item if the TickTick task is a checklist, otherwise a TickTick child task. Order is copied when an item is created, not afterwards. On a conflict TickTick wins, including whether an item is ticked.
 - **Reminders:** TickTick reminders ↔ OpenTodo relative reminders. For all-day tasks, TickTick counts from midnight and OpenTodo from 09:00, and the sync converts between the two.
-- **Habits:** name, repeat, part of the day (morning/afternoon/evening ↔ TickTick's sections) and reminder times are kept in step. Ticking or un-ticking a day in either app is copied to the other, for the last 30 days. OpenTodo can't record a day before a habit's first day there, so ticking such a day in TickTick stays in TickTick only. New TickTick habits appear in an OpenTodo project called **Habits**; new OpenTodo habits are created in TickTick as yes/no habits. A habit with the same name in both apps is paired rather than copied, and TickTick's version wins.
+- **Habits:** name, repeat, part of the day (morning/afternoon/evening ↔ TickTick's sections) and reminder times are kept in step. Ticking or un-ticking a day in either app is copied to the other, for the last 30 days. Older check-ins are left alone unless you [import them](#importing-older-habit-check-ins). OpenTodo can't record a day before a habit's first day there, so ticking such a day in TickTick stays in TickTick only. New TickTick habits appear in an OpenTodo project called **Habits**; new OpenTodo habits are created in TickTick as yes/no habits. A habit with the same name in both apps is paired rather than copied, and TickTick's version wins.
 
 ## OpenTodo end-to-end encryption
 
@@ -253,6 +255,44 @@ docker compose run --rm ticktick-opentodo-sync --match-existing --apply     # re
 ```
 
 Tasks are paired by list/project name plus exact title, when that combination is unique on both sides. Unmatched OpenTodo tasks are listed: the next sync would copy them into TickTick, so delete or fix them first. After pairing, TickTick's content wins for every pair on the next sync.
+
+## Importing older habit check-ins
+
+The sync only keeps the last 30 days of habit check-ins in step. `--import-habit-history` copies everything older from TickTick to OpenTodo, back to your first check-in. It works for habits that are already synced, so you can run it on a new install or on one that has been running for months.
+
+1. **Get the habits synced first.** On a new install, do the [first run](#first-run) up to and including `--apply`. If the sync is already running, update it:
+
+   ```sh
+   git pull && docker compose up -d --build
+   ```
+
+2. **Preview.** This lists how many check-ins each habit would get, and writes nothing:
+
+   ```sh
+   docker compose run --rm ticktick-opentodo-sync --import-habit-history --dry-run
+   ```
+
+3. **Import:**
+
+   ```sh
+   docker compose run --rm ticktick-opentodo-sync --import-habit-history --apply
+   ```
+
+   Each check-in is one request, so 1,000 of them take at least 5 minutes. You can leave the loop running. It waits for the import and skips passes meanwhile, so during a long import the container may show `unhealthy` until its next pass.
+
+If the import stops halfway, run it again: it skips the days OpenTodo already has. Once it's done, there's nothing to turn off.
+
+What to expect:
+
+- **It only adds days, and only to OpenTodo.** TickTick isn't changed. A day OpenTodo already has a record of, such as a skipped one, is left as it is.
+- **Days without a check-in** between your first one and today show as missed in OpenTodo, and count in its statistics.
+- **Days outside the habit's current schedule** are refused by OpenTodo and stay in TickTick only. If a habit used to be daily and is now weekdays only, its old weekend check-ins don't come over. The log says how many.
+- **Completion times** are the time of the import. The days themselves are right.
+- **Reminders:** OpenTodo only accepts old days once the habit starts early enough, so the import moves each habit to its oldest check-in for a moment and then back. OpenTodo may send a reminder or two for it again.
+- **Which habits:** the ones the sync supports, so no amount habits ("8 glasses") or target habits ("3 times a week"). Habits that repeat a set number of times are skipped too, because the import would end them.
+- **Memory:** every later pass reads the imported days as well, an estimated 4 MB per 1,000. See [Running next to Pi-hole](#running-next-to-pi-hole) if you have many thousands.
+
+Without Docker, run `.venv/bin/ticktick-opentodo-sync --import-habit-history --dry-run`, then the same with `--apply`.
 
 ## Running next to Pi-hole
 
@@ -316,7 +356,7 @@ Without `--upgrade` it keeps the current pins and only adds what `pyproject.toml
 ### Code map
 
 - **Pure sync rules:** `engine.py`. Every row of the rules table has a test in `tests/test_engine.py`. `habits.py` is its counterpart for habits.
-- **Orchestration:** `sync.py` and `habit_sync.py` fetch, plan, guard, apply and record.
+- **Orchestration:** `sync.py` and `habit_sync.py` fetch, plan, guard, apply and record. `habit_history.py` is the one-time import of older check-ins.
 - **Field mapping:** `mapping.py`, plus `recurrence.py` for repeat rules.
 - **API clients:** `ticktick.py`, `opentodo.py` (with `e2ee.py` for encryption) and the shared `http.py`.
 - **State:** `state.py` (SQLite).

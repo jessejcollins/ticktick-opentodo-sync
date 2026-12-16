@@ -213,6 +213,8 @@ class FakeOpenTodo:
         """Calls of :meth:`recheck_creates` (the browser race needs a real client to test)."""
         self.today: str | None = None
         """Set by habit tests: OpenTodo's idea of today, for log_habit."""
+        self.unscheduled: set[str] = set()
+        """Days log_habit refuses as not in a habit's schedule."""
         self.unlisted: set[str] = set()
         """Project ids an incomplete listing leaves out (a GET still finds them)."""
 
@@ -303,8 +305,21 @@ class FakeOpenTodo:
 
     def update_task(self, task_id: str, body: JSON) -> JSON:
         self.writes.append(("update", body))
-        self.tasks_[task_id] |= body
-        return copy.deepcopy(self.tasks_[task_id])
+        task = self.tasks_[task_id]
+        day = (body.get("due") or {}).get("date")
+        moved = task.get("habit") and day != (task["due"] or {}).get("date")
+        if moved and day in self._records(task_id):
+            # A series can't move onto a date that has a record.
+            raise ApiError("OpenTodo", "PATCH", "task", 409, "series_date_taken")
+        task |= body
+        return copy.deepcopy(task)
+
+    def _records(self, habit_id: str) -> dict[str, JSON]:
+        return {
+            t["occurrence_date"]: t
+            for t in self.tasks_.values()
+            if t.get("series_id") == habit_id and t["deleted_at"] is None
+        }
 
     def recheck_creates(self) -> int:
         self.rechecks += 1
@@ -333,16 +348,12 @@ class FakeOpenTodo:
         self.writes.append(("log_habit", (habit_id, day, state)))
         habit = self.tasks_[habit_id]
         due = habit["due"]["date"]
-        records = {
-            t["occurrence_date"]: t
-            for t in self.tasks_.values()
-            if t.get("series_id") == habit_id and t["deleted_at"] is None
-        }
-        first = min([habit.setdefault("_first", due), *records])
+        records = self._records(habit_id)
+        first = min([due, *records])
         if state == "clear":
             if day in records:
                 records[day]["deleted_at"] = 1
-        elif day > due or day < first:
+        elif day > due or day < first or day in self.unscheduled:
             raise ApiError("OpenTodo", "POST", "log", 400, "not a scheduled day")
         else:
             rid = self.add_task(habit["title"], habit["project_id"])

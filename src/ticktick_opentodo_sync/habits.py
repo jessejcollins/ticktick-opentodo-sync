@@ -192,12 +192,17 @@ def tt_done_days(docs: Iterable[JSON]) -> set[tuple[str, str]]:
                 latest[day].get("opTime") or ""
             ):
                 latest[day] = c
-        out |= {
-            (str(doc.get("habitId")), day)
-            for day, c in latest.items()
-            if c.get("status") == TT_DONE
-        }
+        out |= {(str(doc.get("habitId")), day) for day, c in latest.items() if _checked(c)}
     return out
+
+
+def _checked(checkin: JSON) -> bool:
+    """Check-ins from 2019 and early 2020 have no ``status``: those count by value and goal."""
+    status = checkin.get("status")
+    if status is not None:
+        return bool(status == TT_DONE)
+    value, goal = float(checkin.get("value") or 0), float(checkin.get("goal") or 0)
+    return value > 0 and value >= goal
 
 
 def ot_done_days(records: Iterable[JSON]) -> set[tuple[str, str]]:

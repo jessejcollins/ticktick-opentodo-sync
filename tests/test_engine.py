@@ -10,7 +10,7 @@ from ticktick_opentodo_sync.engine import (
     Pair,
     Snapshot,
     destructive_count,
-    match_existing,
+    match_twins,
     plan,
 )
 from ticktick_opentodo_sync.models import Task
@@ -156,28 +156,59 @@ def test_destructive_count() -> None:
     assert destructive_count(acts) == 3
 
 
-def test_match_existing_pairs_unique_titles_only() -> None:
+def test_twins_pair_by_project_parent_and_title() -> None:
     tt = Snapshot(
         tasks={
             "a": T,
-            "b": replace(T, title="dup"),
-            "c": replace(T, title="dup"),
-            "d": replace(T, title="only tt"),
+            "b": replace(T, title="only tt"),
+            "c": replace(T, title="sub", parent="a"),
+            "d": replace(T, title="done", completed=True),
+            "e": replace(T, title="paired"),
         }
     )
     ot = Snapshot(
         tasks={
-            "1": T,
-            "2": replace(T, title="dup"),
-            "3": replace(T, title="only ot"),
-            "4": replace(T, title="Buy paint", project="other"),
+            "1": replace(T, notes="older notes"),
+            "2": replace(T, title="only ot"),
+            "3": replace(T, project="other"),
+            "4": replace(T, title="sub", parent="z"),
+            "5": replace(T, title="done"),
+            "6": replace(T, title="paired"),
         }
     )
-    m = match_existing([], tt, ot)
+    m = match_twins([replace(pair(), tt_id="e", ot_id="9")], tt, ot)
     assert m.matches == [("a", "1")]
-    assert sorted(m.tt_unmatched) == ["b", "c", "d"]
-    assert sorted(m.ot_unmatched) == ["2", "3", "4"]
-    assert m.ambiguous == [("p1", "dup")]
+    assert sorted(m.tt_unmatched) == ["b", "c"]
+    assert sorted(m.ot_unmatched) == ["2", "3", "4", "5", "6"]
+    assert not (m.ambiguous or m.tt_held or m.ot_held)
+
+
+def test_identical_twins_pair_first() -> None:
+    """Two in TickTick, one copied already: the copy finds its own, the other is new."""
+    mon, tue = replace(T, notes="mon"), replace(T, notes="tue")
+    m = match_twins([], Snapshot(tasks={"a": mon, "b": tue}), Snapshot(tasks={"1": tue}))
+    assert m.matches == [("b", "1")]
+    assert m.tt_unmatched == ["a"] and m.ambiguous == []
+
+
+def test_twins_that_cannot_be_told_apart_are_held() -> None:
+    tt = Snapshot(tasks={"a": replace(T, notes="x"), "b": replace(T, notes="y")})
+    m = match_twins([], tt, Snapshot(tasks={"1": replace(T, notes="z")}))
+    assert not (m.matches or m.tt_unmatched or m.ot_unmatched)
+    assert (m.tt_held, m.ot_held) == (["a", "b"], ["1"])
+    assert m.ambiguous == [(T.project, T.title)]
+
+
+def test_item_twins_are_never_held() -> None:
+    done = replace(T, completed=True)
+    m = match_twins(
+        [],
+        Snapshot(tasks={"a": T, "b": T, "c": T}),
+        Snapshot(tasks={"1": done, "2": T}),
+        items=True,
+    )
+    assert m.matches == [("a", "2"), ("b", "1")]
+    assert m.tt_unmatched == ["c"] and m.ambiguous == []
 
 
 # --- OpenTodo content overwritten with the create placeholder (browser race) ---------------

@@ -33,7 +33,7 @@ class Pair:
     """Real TickTick project id the task was last seen in (needed for GET/DELETE); refreshed
     each pass the task is seen."""
     base: Task | None = None
-    """Content at the last sync; ``None`` for pairs made by --match-existing."""
+    """Content at the last sync; ``None`` for pairs made by :func:`match_twins`."""
 
 
 @dataclass
@@ -344,7 +344,7 @@ def destructive_count(actions: Sequence[Action]) -> int:
     return sum(a.destructive for a in actions)
 
 
-# --- one-time pairing of pre-existing tasks ---------------------------------------------------
+# --- pairing what is already on both sides ----------------------------------------------------
 
 
 @dataclass
@@ -352,35 +352,60 @@ class MatchResult:
     matches: list[tuple[str, str]] = field(default_factory=list)
     """(tt_id, ot_id)."""
     tt_unmatched: list[str] = field(default_factory=list)
+    """Only on one side: new there (``ot_unmatched`` likewise)."""
     ot_unmatched: list[str] = field(default_factory=list)
+    tt_held: list[str] = field(default_factory=list)
+    """Ambiguous (``ot_held`` likewise): neither paired nor to be copied."""
+    ot_held: list[str] = field(default_factory=list)
     ambiguous: list[tuple[str, str]] = field(default_factory=list)
-    """(project key, title) that occurs more than once on a side."""
+    """(project key, title) on both sides, but which belongs to which isn't clear."""
 
 
-def match_existing(pairs: Iterable[Pair], tt: Snapshot, ot: Snapshot) -> MatchResult:
-    """Pair unpaired open tasks by (project, exact title); only unique keys are paired."""
+def match_twins(
+    pairs: Iterable[Pair], tt: Snapshot, ot: Snapshot, *, items: bool = False
+) -> MatchResult:
+    """Unpaired tasks that are on both sides already: pair them, don't copy each over.
+
+    That's what a state that missed some syncing sees (an older backup, a machine that was
+    off while another one synced, a create whose answer was lost). Twins have the same
+    project, parent and exact title. Identical ones pair first: which of them goes with which
+    makes no difference. A single one left on each side pairs too (TickTick then wins); more
+    are held, as pairing the wrong two would overwrite one with the other's content.
+
+    Only open tasks: an old completed task often shares its title with a new one. Checklist
+    ``items`` are just a title and a tick, so completed ones count and none are held.
+    """
     pairs = list(pairs)
-    paired_tt = {p.tt_id for p in pairs}
-    paired_ot = {p.ot_id for p in pairs}
 
-    def index(snap: Snapshot, paired: set[str]) -> dict[tuple[str, str], list[str]]:
-        idx: dict[tuple[str, str], list[str]] = {}
+    def unpaired(snap: Snapshot, paired: set[str]) -> dict[tuple[str, str, str], list[str]]:
+        out: dict[tuple[str, str, str], list[str]] = {}
         for task_id, t in sorted(snap.tasks.items()):
-            if task_id not in paired and not t.completed:
-                idx.setdefault((t.project, t.title), []).append(task_id)
-        return idx
+            if task_id not in paired and (items or not t.completed):
+                out.setdefault((t.project, t.title, t.parent or ""), []).append(task_id)
+        return out
 
-    tt_idx, ot_idx = index(tt, paired_tt), index(ot, paired_ot)
+    tt_new = unpaired(tt, {p.tt_id for p in pairs})
+    ot_new = unpaired(ot, {p.ot_id for p in pairs})
     res = MatchResult()
-    for key in sorted(tt_idx.keys() | ot_idx.keys()):
-        tts, ots = tt_idx.get(key, []), ot_idx.get(key, [])
-        if len(tts) == 1 and len(ots) == 1:
-            res.matches.append((tts[0], ots[0]))
-            continue
-        if len(tts) > 1 or len(ots) > 1:
-            res.ambiguous.append(key)
-        res.tt_unmatched.extend(tts)
-        res.ot_unmatched.extend(ots)
+    for key in sorted(tt_new.keys() | ot_new.keys()):
+        tts, ots = tt_new.get(key, []), ot_new.get(key, [])
+        for tt_id in list(tts):
+            same = next((o for o in ots if ot.tasks[o] == tt.tasks[tt_id]), None)
+            if same is not None:
+                res.matches.append((tt_id, same))
+                tts.remove(tt_id)
+                ots.remove(same)
+        if items or len(tts) == len(ots) == 1:
+            n = min(len(tts), len(ots))
+            res.matches.extend(zip(tts[:n], ots[:n], strict=True))
+            tts, ots = tts[n:], ots[n:]
+        if tts and ots:
+            res.ambiguous.append(key[:2])
+            res.tt_held.extend(tts)
+            res.ot_held.extend(ots)
+        else:
+            res.tt_unmatched.extend(tts)
+            res.ot_unmatched.extend(ots)
     return res
 
 

@@ -197,7 +197,7 @@ The same limit applies to habit check-ins being cleared, in either app: those bl
 
 Deletions are also limited over time. If a pass would take the deletions of the last 24 hours past `TICKTICK_OPENTODO_SYNC_MAX_DELETES_PER_DAY` (default 50), it blocks the same way. This catches a fault that deletes a few tasks every pass and so never trips the per-pass limit. Once it trips, the block holds even after the 24 hours roll over, so what it held back is never applied unreviewed. It lifts with `--allow-bulk`, or by itself once no deletion is planned. Deletions you approve with `--allow-bulk` don't count. `--status` shows the count so far: `deletes (24 h): 3 of 50`.
 
-New tasks are limited per pass too, through `TICKTICK_OPENTODO_SYNC_MAX_CREATES` (default 50, not applied to the first seed). Many new tasks at once most likely means lost pairs, for example an older state backup restored: every task made since would be duplicated in both apps. A legitimate bulk add, such as a large template, goes through with `--allow-bulk`.
+New tasks are limited per pass too, through `TICKTICK_OPENTODO_SYNC_MAX_CREATES` (default 50, not applied to the first seed). Many new tasks at once most likely means lost pairs, for example an older state backup restored. The sync [links tasks it finds in both apps](#pairing-tasks-that-already-exist), so only the ones it can't match count here; those would be duplicated. A legitimate bulk add, such as a large template, goes through with `--allow-bulk`.
 
 So are overwrites of TickTick tasks, through `TICKTICK_OPENTODO_SYNC_MAX_UPDATES` (default 50). Writes to OpenTodo aren't counted, as it keeps each task's history and TickTick has nothing the sync could restore from. Many at once is a bulk edit in OpenTodo, or something misread as one. That's what happened on 2026-11-21, when ciphertext read as an edit overwrote 66 TickTick tasks. A real bulk edit made in OpenTodo goes through with `--allow-bulk`.
 
@@ -245,14 +245,22 @@ With encryption on, OpenTodo's server only holds ciphertext for task titles and 
 
 ## Pairing tasks that already exist
 
-If OpenTodo already holds copies of your TickTick tasks, pair them instead of creating duplicates:
+Every pass looks for new tasks that are already in both apps, and links them instead of copying each one over. This happens when the sync's saved state is missing pairs: after restoring an older backup, after [moving to another machine](#moving-to-another-machine), or when a pass was cut off right after creating a task.
+
+- **What counts as the same task:** the same list, the same parent task (for subtasks) and exactly the same title, open in both apps. Checklist items are matched by title within their task.
+- **If the two differ,** TickTick's content wins.
+- **If several share a title** and it isn't clear which belongs to which, none of them sync until you rename or delete the extra ones. The log names them once, as a warning.
+- **A task you add by hand in both apps** between two passes becomes one pair too.
+- **Not recognised:** a task renamed, moved to another list or completed in only one of the apps. If it has no saved pair, it's copied as a new task.
+
+With no saved pairs at all, the sync refuses to start while OpenTodo has open tasks. That lets you check the result first:
 
 ```sh
 docker compose run --rm ticktick-opentodo-sync --match-existing --dry-run   # report only
 docker compose run --rm ticktick-opentodo-sync --match-existing --apply     # record the pairs
 ```
 
-Tasks are paired by list/project name plus exact title, when that combination is unique on both sides. Unmatched OpenTodo tasks are listed: the next sync would copy them into TickTick, so delete or fix them first. After pairing, TickTick's content wins for every pair on the next sync.
+Unmatched OpenTodo tasks are listed: the next sync would copy them into TickTick, so delete or fix them first.
 
 ## Running next to Pi-hole
 
@@ -281,6 +289,41 @@ docker compose down && docker volume rm ticktick-opentodo-sync-data             
 ```
 
 After a reset, every task looks new on both sides. Empty OpenTodo or use `--match-existing` before syncing again. Habits are paired again by name on the next pass, and the **Habits** project is recognised again: a project with that name holding habits, unless it belongs to a TickTick list of that name.
+
+### Moving to another machine
+
+Which TickTick task belongs to which OpenTodo task is saved only in the state volume, not in either app. So take the state along, and **run the sync in one place at a time**.
+
+1. **On the old machine,** let the last changes sync, then stop the sync and copy out its state:
+
+   ```sh
+   docker compose stop
+   docker compose cp ticktick-opentodo-sync:/data/ticktick-opentodo-sync.sqlite3 ./state.sqlite3
+   ```
+
+2. **Copy two files to the new machine's checkout:** `state.sqlite3` and `.env`. Both are private: the state holds your task content, and `.env` your tokens.
+
+3. **On the new machine,** put the state into its empty volume and check it:
+
+   ```sh
+   docker compose build
+   docker compose run --rm -T --entrypoint sh ticktick-opentodo-sync \
+     -c 'umask 077 && cat > /data/ticktick-opentodo-sync.sqlite3' < state.sqlite3
+   docker compose run --rm ticktick-opentodo-sync --status     # the same number of task pairs as before
+   docker compose run --rm ticktick-opentodo-sync --dry-run    # should plan little or nothing
+   docker compose up -d
+   ```
+
+4. **Delete `state.sqlite3`** from both checkouts. On the old machine, run `docker compose down` to remove the stopped container; its volume stays.
+
+**Moving back** works the same way, in the other direction. The old machine still has its outdated state, so clear that before step 3, with the full reset above. Restoring a backup on the same machine is step 3 as well, after a full reset.
+
+**If you start an old location with its outdated state,** the sync links the tasks and checklist items it finds in both apps instead of copying them again. Copying the state is still better:
+
+- A task renamed, moved or completed in only one app since then isn't recognised, and is copied.
+- Where both apps changed since the outdated state was saved, TickTick wins. An OpenTodo edit that hadn't reached TickTick yet is overwritten.
+
+Do a dry run first, and stop the sync on the other machine before you apply anything.
 
 ## Development
 

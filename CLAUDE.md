@@ -28,7 +28,7 @@ The same tasks show up in both apps, so someone can keep using TickTick day to d
 - **Never delete in bulk by accident.** If a pass would delete or complete more than N tasks (configurable, default 10), it stops, logs a warning and records the block. In one-shot mode it exits non-zero. In loop mode the container keeps running and reports unhealthy until a run with `--allow-bulk` clears the block.
   - The same applies across passes: deletions over any 24 hours are capped too (`MAX_DELETES_PER_DAY`, default 50; `--allow-bulk` deletions don't count), so a fault that deletes a few tasks every pass is caught as well. Once it trips it holds, also after the 24 hours roll over, until `--allow-bulk` or until no deletion is planned.
   - The habit guard (check-ins cleared, in either app) blocks the same way.
-  - So do more than `MAX_CREATES` new tasks in one pass (default 50; not the first seed, not checklist items). That is most likely lost pairs, e.g. an older state backup restored, about to be duplicated in both apps.
+  - So do more than `MAX_CREATES` new tasks in one pass (default 50; not the first seed, not checklist items). That is most likely lost pairs, e.g. an older state backup restored, about to be duplicated in both apps. Tasks on both sides are paired first (see Pairing twins) and don't count.
   - And more than `MAX_UPDATES` TickTick tasks overwritten in one pass (default 50; writes to OpenTodo, which keeps history, aren't counted). The 2026-11-21 incident overwrote 66.
 - **Code style:** idiomatic, fully typed Python; `ruff` and `mypy --strict` clean.
 
@@ -136,12 +136,19 @@ Settled answers from the build. Dates are when they were decided or learned.
 - **State write failures** (2026-11-25). A remote create whose pair couldn't be recorded (disk full) was created again by every later pass, and its copy was copied back, so the duplicates doubled each pass.
   - Before a pass first writes to either app, it proves the state is writable (`State.check_writable`, one small meta write). Passes with nothing to write still write nothing.
   - Any `sqlite3.Error` ends the pass; the per-action handlers re-raise it.
-  - Remaining risk: a crash between a remote create and recording its pair still leaves one duplicate on each side.
+  - A crash between a remote create and recording its pair left one duplicate on each side. The next pass now pairs the two (see Pairing twins).
+- **Pairing twins** (2026-12-16). A state that missed some syncing (an older backup, or a machine started again after the sync ran elsewhere) saw every task made since as new on both sides, and copied each one over. `MAX_CREATES` only caught more than 50, and never checklist items.
+  - Every pass pairs unpaired open tasks with the same project, parent and exact title (`engine.match_twins`, TickTick wins). Identical ones pair first; a single one left on each side pairs too. Anything else is held: not synced, with one warning per process. Checklist items (title and tick only) are never held.
+  - Completed tasks aren't matched: an old one often shares its title with a new one.
+  - It happens in `collect()`, parents before subtasks, as subtasks are read through their parent's pair. The pairs are recorded in `run()`, after the guards.
+  - The first-sync refusal stays: with no pairs at all, `--match-existing` (the same matching, as a report first) is still a deliberate step.
+  - Not covered: a task renamed, moved or completed on one side only; a stored pair whose OpenTodo task was deleted and recreated meanwhile; two instances running at once (README: one place at a time).
+  - Checked by a dry run on a state 11 days old: 82 planned creates (blocked) became 42 pairs and 3 creates.
 - **A pair's TickTick list** (2026-11-25): `pairs.tt_project` is the list the task was last seen in, refreshed every pass (written only when it changed). TickTick's GET and DELETE take the list in the path. Whether they answer for a task under another list is unverified, so the fakes treat that as a 404 (see `docs/api-notes.md`).
 - **Retries** (2026-11-25). Retrying everything after timeouts and 5xx repeated creates whose answer was lost (duplicates) and TickTick completions (a repeating task moved on twice).
   - **Repeated freely:** requests that are safe to repeat: GET, PUT, PATCH, DELETE, and a POST with an `Idempotency-Key` (OpenTodo dedupes it). OpenTodo project and label creates now carry one too.
   - **Marked repeatable:** TickTick's POST reads, task and habit updates, check-ins and moves (`idempotent=True`).
-  - **Everything else** (TickTick creates and completions, OpenTodo habit logs and occurrence completions) is repeated only when the answer says it wasn't acted on: a connection error, 429, or 503 with `Retry-After`. Otherwise the action fails with a warning and the next pass reconciles. For task and habit creates that still means one duplicate when the lost request did go through; lists, projects and labels are matched by name next pass instead.
+  - **Everything else** (TickTick creates and completions, OpenTodo habit logs and occurrence completions) is repeated only when the answer says it wasn't acted on: a connection error, 429, or 503 with `Retry-After`. Otherwise the action fails with a warning and the next pass reconciles. What a lost create did make is matched by name or title next pass, not created again (tasks since 2026-12-16).
 - **Tags ↔ labels:** OpenTodo has no tags. It has labels, referenced by ID. They are matched by lowercase name, and missing labels are created.
 - **Priority mapping:** TickTick `0/1/3/5` (none/low/medium/high) ↔ OpenTodo `4/3/2/1` (1 is highest, 4 is the default).
 - **Conflicts:** TickTick wins every field except completion. A completion made on either side is never undone by a conflict ("Completed in either app" takes priority).
